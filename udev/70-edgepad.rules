@@ -1,0 +1,4 @@
+# Let the active local session read touchpads (not keyboards).
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"
+# edgepad forwards normal touchpad input through a virtual touchpad.
+SUBSYSTEM=="misc", KERNEL=="uinput", TAG+="uaccess", OPTIONS+="static_node=uinput"

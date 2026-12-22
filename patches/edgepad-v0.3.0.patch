@@ -1,0 +1,1627 @@
+diff --git c/src/actions.rs i/src/actions.rs
+index cb9b6b6..2f573d7 100644
+--- c/src/actions.rs
++++ i/src/actions.rs
+@@ -9,6 +9,7 @@ use crate::core::{Gesture, SliderStep};
+ use crate::proxy::GestureHandler;
+ 
+ mod command;
++mod control_ipc;
+ mod process;
+ mod stats;
+ #[cfg(test)]
+@@ -22,6 +23,10 @@ pub use stats::ActionDispatcherStats;
+ use command::ActionSource;
+ use worker::ActionWorker;
+ 
++pub(crate) fn native_command(argv: &[String]) -> bool {
++    control_ipc::is_native(argv)
++}
++
+ /// Dropping the dispatcher requests cancellation and waits up to one second
+ /// for its worker, just as `shutdown` does.
+ #[derive(Debug)]
+@@ -32,6 +37,25 @@ pub struct ActionDispatcher {
+ }
+ 
+ impl ActionDispatcher {
++    pub fn reload_native_controls(&mut self) {
++        crate::controls::reload_now();
++        control_ipc::reset_motion();
++    }
++    pub fn begin_input_frame(
++        &mut self,
++        contacts: usize,
++        timestamp: Option<std::time::Duration>,
++    ) -> bool {
++        let native = self.sliders.iter().any(|s| {
++            s.positive.argv.first().is_some_and(|p| {
++                std::path::Path::new(p)
++                    .file_name()
++                    .is_some_and(|name| name == "edgepad-control")
++            })
++        });
++        (native || self.bindings.iter().any(|b| b.zone.is_corner()))
++            && control_ipc::begin_frame(contacts, timestamp)
++    }
+     pub fn new(bindings: Vec<GestureBindingConfig>, queue_capacity: usize) -> Result<Self, String> {
+         Self::with_runner(bindings, queue_capacity, ProcessCommandRunner)
+     }
+@@ -72,6 +96,9 @@ impl ActionDispatcher {
+     }
+ 
+     pub fn dispatch_gesture(&mut self, gesture: Gesture) {
++        if std::env::var_os("EDGEPAD_TRACE").is_some() {
++            eprintln!("edgepad recognized: {gesture:?}");
++        }
+         let Some(binding) = self
+             .bindings
+             .iter()
+@@ -112,6 +139,18 @@ impl ActionDispatcher {
+         };
+ 
+         self.worker.stats.increment_matched_slider_steps();
++        let argv = &slider.action_for(step.direction).argv;
++        if let Some(result) = control_ipc::dispatch_step(argv, step.tracking_id) {
++            self.worker.stats.increment_started_commands();
++            match result {
++                Ok(()) => self.worker.stats.increment_succeeded_commands(),
++                Err(err) => {
++                    self.worker.stats.increment_failed_commands();
++                    eprintln!("edgepad direct control failed: {err}");
++                }
++            }
++            return;
++        }
+         self.worker.enqueue(
+             ActionSource::SliderStep(step),
+             slider.action_for(step.direction).argv.clone(),
+diff --git c/src/actions/command.rs i/src/actions/command.rs
+index 6a2da84..fe550a0 100644
+--- c/src/actions/command.rs
++++ i/src/actions/command.rs
+@@ -87,6 +87,10 @@ fn zone_name(zone: Zone) -> &'static str {
+         Zone::Right => "right",
+         Zone::Top => "top",
+         Zone::Bottom => "bottom",
++        Zone::TopLeft => "top-left",
++        Zone::TopRight => "top-right",
++        Zone::BottomLeft => "bottom-left",
++        Zone::BottomRight => "bottom-right",
+     }
+ }
+ 
+diff --git c/src/actions/control_ipc.rs i/src/actions/control_ipc.rs
+new file mode 100644
+index 0000000..9b0daa9
+--- /dev/null
++++ i/src/actions/control_ipc.rs
+@@ -0,0 +1,267 @@
++//! Local fast path for the native edge controller. Send directly from the
++//! recognizer: no process startup, completion polling, or serial action queue.
++//! Other commands continue through the normal action worker.
++
++use std::os::unix::net::UnixDatagram;
++use std::path::Path;
++use std::sync::{Mutex, OnceLock};
++use std::time::Duration;
++
++// Fine messages carry thousandths of a percentage point. Four native events
++// cover the original configured distance and adjustment, without extra delay.
++const MAGIC: u32 = 0x45444732;
++const FINE_STEP: i32 = 250;
++
++#[derive(Default)]
++struct Motion {
++    contact: Option<i32>,
++    frame: Option<Duration>,
++    steps: u32,
++    interval_ms: f64,
++    direction: i32,
++    remainder: f64,
++}
++#[derive(Default)]
++struct FrameState {
++    timestamp: Option<Duration>,
++    motion: [Motion; 2],
++    policy: Option<(bool, u64)>,
++}
++impl FrameState {
++    fn begin(
++        &mut self,
++        settings: &crate::controls::Settings,
++        contacts: usize,
++        timestamp: Option<Duration>,
++    ) {
++        let policy = (settings.acceleration, settings.acceleration_gain.to_bits());
++        if self.policy != Some(policy) || contacts == 0 {
++            self.motion = Default::default();
++        }
++        self.policy = Some(policy);
++        self.timestamp = timestamp;
++    }
++}
++fn state() -> &'static Mutex<FrameState> {
++    static STATE: OnceLock<Mutex<FrameState>> = OnceLock::new();
++    STATE.get_or_init(|| Mutex::new(FrameState::default()))
++}
++pub(super) fn begin_frame(contacts: usize, timestamp: Option<Duration>) -> bool {
++    let settings = crate::controls::settings();
++    state()
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .begin(&settings, contacts, timestamp);
++    !settings.enabled
++        || (settings.multitouch_guard && contacts > 1)
++        || crate::controls::typing_recent(settings.typing_guard_ms)
++}
++pub(super) fn reset_motion() {
++    *state().lock().unwrap_or_else(|e| e.into_inner()) = FrameState::default();
++}
++pub(super) fn is_native(argv: &[String]) -> bool {
++    packet(argv).is_some()
++}
++fn accelerated_delta(
++    m: &mut Motion,
++    settings: &crate::controls::Settings,
++    delta: i32,
++    contact: i32,
++    timestamp: Option<Duration>,
++) -> i32 {
++    if !settings.acceleration || delta.abs() != 1 {
++        return delta;
++    }
++    let Some(timestamp) = timestamp else {
++        return delta;
++    };
++    if m.contact != Some(contact) || m.direction != delta.signum() {
++        *m = Motion {
++            contact: Some(contact),
++            frame: Some(timestamp),
++            direction: delta.signum(),
++            ..Motion::default()
++        };
++    }
++    if m.frame != Some(timestamp) {
++        let elapsed = timestamp
++            .saturating_sub(m.frame.unwrap_or(timestamp))
++            .as_secs_f64()
++            * 1000.0;
++        m.interval_ms = if elapsed <= 120.0 { elapsed } else { 0.0 };
++        m.frame = Some(timestamp);
++        m.steps = 0;
++    }
++    m.steps += 1;
++    let rate = if m.interval_ms > 0.0 {
++        m.steps as f64 * 1000.0 / m.interval_ms
++    } else {
++        0.0
++    };
++    let amount = ((rate - 35.0) / 90.0).clamp(0.0, 1.0);
++    let gain = 1.0 + (settings.acceleration_gain - 1.0) * amount;
++    let magnitude = gain + m.remainder;
++    let whole = magnitude.floor() as i32;
++    m.remainder = magnitude - whole as f64;
++    whole * delta.signum()
++}
++
++fn packet(argv: &[String]) -> Option<[u8; 12]> {
++    if argv.len() != 3 || Path::new(&argv[0]).file_name()?.to_str()? != "edgepad-control" {
++        return None;
++    }
++    let kind = match argv[1].as_str() {
++        "volume" => b'v',
++        "brightness" => b'b',
++        _ => return None,
++    };
++    let delta: i32 = argv[2].parse().ok()?;
++    if !(-100..=100).contains(&delta) {
++        return None;
++    }
++    let mut bytes = [0; 12];
++    bytes[..4].copy_from_slice(&MAGIC.to_ne_bytes());
++    bytes[4..8].copy_from_slice(&(delta * FINE_STEP).to_ne_bytes());
++    bytes[8] = kind;
++    Some(bytes)
++}
++
++fn send(bytes: &[u8; 12], path: &Path) -> Result<(), String> {
++    let socket = UnixDatagram::unbound().map_err(|e| e.to_string())?;
++    socket.set_nonblocking(true).map_err(|e| e.to_string())?;
++    match socket.send_to(bytes, path) {
++        Ok(12) => Ok(()),
++        Ok(n) => Err(format!("short control message: {n} bytes")),
++        Err(e) => Err(format!("native edge control: {e}")),
++    }
++}
++
++pub(super) fn dispatch_step(argv: &[String], contact: i32) -> Option<Result<(), String>> {
++    let mut bytes = packet(argv)?;
++    let settings = crate::controls::settings();
++    if settings.acceleration {
++        let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
++        let timestamp = state.timestamp;
++        let index = usize::from(bytes[8] == b'b');
++        let delta = i32::from_ne_bytes(bytes[4..8].try_into().unwrap()) / FINE_STEP;
++        let delta = accelerated_delta(
++            &mut state.motion[index],
++            &settings,
++            delta,
++            contact,
++            timestamp,
++        );
++        bytes[4..8].copy_from_slice(&(delta * FINE_STEP).to_ne_bytes());
++    }
++    Some(match std::env::var_os("XDG_RUNTIME_DIR") {
++        Some(runtime) => send(&bytes, &Path::new(&runtime).join("edgepad-control.sock")),
++        None => Err("XDG_RUNTIME_DIR is missing for native edge control".to_string()),
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use std::time::{Duration, Instant};
++
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++
++    #[test]
++    fn toggling_acceleration_clears_boost_and_fractional_state() {
++        let mut frame = FrameState::default();
++        let mut settings = crate::controls::Settings {
++            acceleration: true,
++            ..crate::controls::Settings::default()
++        };
++        frame.begin(&settings, 1, Some(Duration::ZERO));
++        frame.motion[0].remainder = 0.9;
++        frame.motion[0].contact = Some(4);
++        frame.motion[0].steps = 8;
++        settings.acceleration = false;
++        frame.begin(&settings, 1, Some(Duration::from_millis(8)));
++        assert_eq!(frame.motion[0].remainder, 0.0);
++        assert_eq!(frame.motion[0].contact, None);
++        settings.acceleration = true;
++        frame.begin(&settings, 1, Some(Duration::from_millis(16)));
++        assert_eq!(frame.motion[0].steps, 0);
++    }
++
++    #[test]
++    fn acceleration_is_optional_precise_when_slow_and_resets_on_reversal() {
++        let mut m = Motion::default();
++        let mut settings = crate::controls::Settings::default();
++        for t in 0..10 {
++            assert_eq!(
++                accelerated_delta(&mut m, &settings, 1, 1, Some(Duration::from_millis(t * 5))),
++                1
++            );
++        }
++        settings.acceleration = true;
++        m = Motion::default();
++        for t in 0..10 {
++            assert_eq!(
++                accelerated_delta(&mut m, &settings, 1, 1, Some(Duration::from_millis(t * 80))),
++                1
++            );
++        }
++        m = Motion::default();
++        let values: Vec<_> = (0..10)
++            .map(|t| accelerated_delta(&mut m, &settings, 1, 2, Some(Duration::from_millis(t * 5))))
++            .collect();
++        assert!(values[1..].iter().any(|n| *n > 1));
++        assert_eq!(
++            accelerated_delta(&mut m, &settings, -1, 2, Some(Duration::from_millis(50))),
++            -1
++        );
++        assert_eq!(
++            accelerated_delta(&mut m, &settings, 1, 3, Some(Duration::from_millis(55))),
++            1
++        );
++    }
++
++    #[test]
++    fn native_transport_preserves_signed_direction_and_order() {
++        let path = std::env::temp_dir().join(format!(
++            "edgepad-ipc-test-{}-{}.sock",
++            std::process::id(),
++            NEXT.fetch_add(1, Ordering::Relaxed)
++        ));
++        let receiver = UnixDatagram::bind(&path).unwrap();
++        receiver
++            .set_read_timeout(Some(Duration::from_secs(1)))
++            .unwrap();
++        let start = Instant::now();
++        for (kind, delta) in [("volume", -1), ("volume", 1), ("brightness", -100)] {
++            let args = [
++                "/home/test/.local/bin/edgepad-control",
++                kind,
++                &delta.to_string(),
++            ]
++            .map(str::to_string);
++            let bytes = packet(&args).unwrap();
++            send(&bytes, &path).unwrap();
++            let mut received = [0; 12];
++            assert_eq!(receiver.recv(&mut received).unwrap(), 12);
++            assert_eq!(u32::from_ne_bytes(received[..4].try_into().unwrap()), MAGIC);
++            assert_eq!(
++                i32::from_ne_bytes(received[4..8].try_into().unwrap()),
++                delta * FINE_STEP
++            );
++            assert_eq!(received[8], if kind == "volume" { b'v' } else { b'b' });
++        }
++        eprintln!("three native IPC round trips: {:?}", start.elapsed());
++        std::fs::remove_file(path).unwrap();
++    }
++
++    #[test]
++    fn ordinary_commands_keep_the_normal_runner() {
++        for args in [
++            vec!["printf", "volume", "-1"],
++            vec!["edgepad-control", "serve"],
++            vec!["edgepad-control", "volume", "-101"],
++        ] {
++            assert!(packet(&args.into_iter().map(str::to_string).collect::<Vec<_>>()).is_none());
++        }
++    }
++}
+diff --git c/src/app/daemon.rs i/src/app/daemon.rs
+index 5efdcc7..0587186 100644
+--- c/src/app/daemon.rs
++++ i/src/app/daemon.rs
+@@ -180,6 +180,7 @@ impl DaemonRuntimeHandler {
+             eprintln!("edgepad daemon: reload rejected: palm_rejection changed; restart required; keeping previous configuration");
+             return None;
+         }
++        self.dispatcher.reload_native_controls();
+         if candidate == self.active_config {
+             eprintln!("edgepad daemon: reload complete; configuration unchanged");
+             return None;
+@@ -215,6 +216,9 @@ impl DaemonRuntimeHandler {
+ }
+ 
+ impl GestureHandler for DaemonRuntimeHandler {
++    fn begin_input_frame(&mut self, contacts: usize, timestamp: Option<Duration>) -> bool {
++        self.dispatcher.begin_input_frame(contacts, timestamp)
++    }
+     fn handle_gesture(&mut self, gesture: edgepad::core::Gesture) {
+         self.dispatcher.dispatch_gesture(gesture);
+     }
+diff --git c/src/app/presentation.rs i/src/app/presentation.rs
+index c8ee5d5..7334cfa 100644
+--- c/src/app/presentation.rs
++++ i/src/app/presentation.rs
+@@ -143,6 +143,10 @@ pub(super) fn zone_name(zone: Zone) -> &'static str {
+         Zone::Right => "right",
+         Zone::Top => "top",
+         Zone::Bottom => "bottom",
++        Zone::TopLeft => "top-left",
++        Zone::TopRight => "top-right",
++        Zone::BottomLeft => "bottom-left",
++        Zone::BottomRight => "bottom-right",
+     }
+ }
+ 
+diff --git c/src/config.rs i/src/config.rs
+index c18c4e5..4b92460 100644
+--- c/src/config.rs
++++ i/src/config.rs
+@@ -35,6 +35,7 @@ pub struct EdgepadConfig {
+     pub device: DeviceConfig,
+     pub edge_width: f32,
+     pub palm_rejection: bool,
++    pub retain_palm_labels: bool,
+     pub edge_width_overrides: EdgeWidthOverrides,
+     pub tap_min_duration_ms: u64,
+     pub tap_max_duration_ms: u64,
+@@ -59,6 +60,7 @@ impl Default for EdgepadConfig {
+             device: DeviceConfig::Auto,
+             edge_width: DEFAULT_EDGE_WIDTH,
+             palm_rejection: DEFAULT_PALM_REJECTION,
++            retain_palm_labels: true,
+             edge_width_overrides: EdgeWidthOverrides::default(),
+             tap_min_duration_ms: DEFAULT_TAP_MIN_DURATION_MS,
+             tap_max_duration_ms: DEFAULT_TAP_MAX_DURATION_MS,
+diff --git c/src/config/parse.rs i/src/config/parse.rs
+index 4d78258..4fb86c6 100644
+--- c/src/config/parse.rs
++++ i/src/config/parse.rs
+@@ -36,6 +36,9 @@ impl EdgepadConfig {
+         if let Some(palm_rejection) = raw.palm_rejection {
+             config.palm_rejection = palm_rejection;
+         }
++        if let Some(retain) = raw.retain_palm_labels {
++            config.retain_palm_labels = retain;
++        }
+         if let Some(edge_width) = raw.edge_width {
+             config.edge_width = validate_edge_width(edge_width, "edge_width")?;
+         }
+@@ -130,6 +133,11 @@ impl SliderBindingConfig {
+         let label = slider_label(index);
+         let zone = parse_zone(&raw.zone)
+             .ok_or_else(|| format!("{}.zone must be one of: left, right, top, bottom", label))?;
++        if zone.is_corner() {
++            return Err(format!(
++                "{label}.zone: corners support double-tap gestures only"
++            ));
++        }
+         let axis = default_slider_axis(zone);
+         let step = match raw.step {
+             Some(step) => validate_slider_step(step, &format!("{label}.step"))?,
+@@ -168,13 +176,16 @@ impl GestureBindingConfig {
+     fn from_raw(index: usize, raw: RawGestureBindingConfig) -> Result<Self, String> {
+         let label = gesture_label(index);
+         let zone = parse_zone(&raw.zone)
+-            .ok_or_else(|| format!("{}.zone must be one of: left, right, top, bottom", label))?;
++            .ok_or_else(|| format!("{}.zone must be an edge or corner (top-left, top-right, bottom-left, bottom-right)", label))?;
+         let direction = parse_direction(&raw.direction).ok_or_else(|| {
+             format!(
+                 "{}.direction must be one of: up, down, left, right, tap, double-tap",
+                 label
+             )
+         })?;
++        if zone.is_corner() && direction != GestureDirection::DoubleTap {
++            return Err(format!("{label}: corners support double-tap gestures only"));
++        }
+         let action = GestureActionConfig::from_raw(index, raw.action)?;
+ 
+         Ok(Self {
+@@ -205,6 +216,10 @@ fn parse_zone(raw: &str) -> Option<Zone> {
+         "right" => Some(Zone::Right),
+         "top" => Some(Zone::Top),
+         "bottom" => Some(Zone::Bottom),
++        "top-left" => Some(Zone::TopLeft),
++        "top-right" => Some(Zone::TopRight),
++        "bottom-left" => Some(Zone::BottomLeft),
++        "bottom-right" => Some(Zone::BottomRight),
+         _ => None,
+     }
+ }
+@@ -227,6 +242,10 @@ fn zone_name(zone: Zone) -> &'static str {
+         Zone::Right => "right",
+         Zone::Top => "top",
+         Zone::Bottom => "bottom",
++        Zone::TopLeft => "top-left",
++        Zone::TopRight => "top-right",
++        Zone::BottomLeft => "bottom-left",
++        Zone::BottomRight => "bottom-right",
+     }
+ }
+ 
+@@ -245,6 +264,7 @@ fn default_slider_axis(zone: Zone) -> SliderAxis {
+     match zone {
+         Zone::Left | Zone::Right => SliderAxis::Vertical,
+         Zone::Top | Zone::Bottom => SliderAxis::Horizontal,
++        _ => unreachable!("corner sliders are rejected before axis selection"),
+     }
+ }
+ 
+diff --git c/src/config/parse/schema.rs i/src/config/parse/schema.rs
+index ba5a99a..3a98fab 100644
+--- c/src/config/parse/schema.rs
++++ i/src/config/parse/schema.rs
+@@ -8,6 +8,7 @@ use serde::Deserialize;
+ pub(super) struct RawEdgepadConfig {
+     pub(super) device: Option<String>,
+     pub(super) palm_rejection: Option<bool>,
++    pub(super) retain_palm_labels: Option<bool>,
+     pub(super) edge_width: Option<f32>,
+     pub(super) left_edge_width: Option<f32>,
+     pub(super) right_edge_width: Option<f32>,
+diff --git c/src/config/runtime.rs i/src/config/runtime.rs
+index c59a95e..266aea4 100644
+--- c/src/config/runtime.rs
++++ i/src/config/runtime.rs
+@@ -50,7 +50,15 @@ impl EdgepadConfig {
+             .map(|slider| SliderSpec {
+                 zone: slider.zone,
+                 axis: slider.axis,
+-                step: slider.step,
++                // Native actions use quarter-percent increments at a quarter
++                // of the configured distance, preserving overall sensitivity.
++                step: if crate::actions::native_command(&slider.positive.argv)
++                    && crate::actions::native_command(&slider.negative.argv)
++                {
++                    slider.step / 4.0
++                } else {
++                    slider.step
++                },
+             })
+             .collect()
+     }
+@@ -58,6 +66,7 @@ impl EdgepadConfig {
+     pub fn engine_options(&self) -> EngineOptions {
+         EngineOptions {
+             palm_rejection: self.palm_rejection,
++            retain_palm_labels: self.retain_palm_labels,
+             tap_min_duration: Duration::from_millis(self.tap_min_duration_ms),
+             tap_max_duration: Duration::from_millis(self.tap_max_duration_ms),
+             swipe_min_distance: self.swipe_min_distance,
+diff --git c/src/controls.rs i/src/controls.rs
+new file mode 100644
+index 0000000..9c0a2aa
+--- /dev/null
++++ i/src/controls.rs
+@@ -0,0 +1,112 @@
++//! Local edge-control preferences. File reloads are throttled and performed
++//! outside individual slider steps. Invalid files keep the last good settings.
++use serde::Deserialize;
++use std::path::PathBuf;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant, SystemTime};
++
++#[derive(Debug, Clone, Deserialize)]
++#[serde(default, deny_unknown_fields)]
++pub struct Settings {
++    pub enabled: bool,
++    pub acceleration: bool,
++    pub acceleration_gain: f64,
++    pub typing_guard_ms: u64,
++    pub multitouch_guard: bool,
++}
++impl Default for Settings {
++    fn default() -> Self {
++        Self {
++            enabled: true,
++            acceleration: false,
++            acceleration_gain: 2.0,
++            typing_guard_ms: 450,
++            multitouch_guard: true,
++        }
++    }
++}
++pub fn parse(text: &str) -> Result<Settings, String> {
++    let settings: Settings = toml::from_str(text).map_err(|e| e.to_string())?;
++    if !settings.acceleration_gain.is_finite()
++        || !(1.0..=3.0).contains(&settings.acceleration_gain)
++        || settings.typing_guard_ms > 1500
++    {
++        return Err("gain must be 1..3 and typing guard 0..1500 ms".into());
++    }
++    Ok(settings)
++}
++struct Cached {
++    settings: Settings,
++    checked: Option<Instant>,
++    modified: Option<SystemTime>,
++}
++fn cache() -> &'static Mutex<Cached> {
++    static CACHE: OnceLock<Mutex<Cached>> = OnceLock::new();
++    CACHE.get_or_init(|| {
++        Mutex::new(Cached {
++            settings: Settings::default(),
++            checked: None,
++            modified: None,
++        })
++    })
++}
++pub fn reload_now() {
++    cache().lock().unwrap_or_else(|e| e.into_inner()).checked = None;
++    let _ = settings();
++}
++pub fn settings() -> Settings {
++    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
++    if cache
++        .checked
++        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
++    {
++        cache.checked = Some(Instant::now());
++        let path = std::env::var_os("XDG_CONFIG_HOME")
++            .map(PathBuf::from)
++            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
++            .unwrap_or_default()
++            .join("edgepad/controls.toml");
++        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
++        if modified != cache.modified {
++            cache.modified = modified;
++            if let Ok(text) = std::fs::read_to_string(path) {
++                match parse(&text) {
++                    Ok(settings) => cache.settings = settings,
++                    Err(e) => eprintln!("edge controls: keeping previous preferences: {e}"),
++                }
++            }
++        }
++    }
++    cache.settings.clone()
++}
++pub fn typing_recent(guard_ms: u64) -> bool {
++    if guard_ms == 0 {
++        return false;
++    }
++    std::env::var_os("XDG_RUNTIME_DIR")
++        .and_then(|p| std::fs::metadata(PathBuf::from(p).join("edgepad-typing")).ok())
++        .and_then(|m| m.modified().ok())
++        .and_then(|t| t.elapsed().ok())
++        .is_some_and(|age| age < Duration::from_millis(guard_ms))
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn optional_acceleration_and_guard_limits_validate() {
++        assert!(!parse("").unwrap().acceleration);
++        assert!(
++            parse("acceleration = true\nacceleration_gain = 2.5")
++                .unwrap()
++                .acceleration
++        );
++        for invalid in [
++            "acceleration_gain = nan",
++            "acceleration_gain = 0.5",
++            "typing_guard_ms = 2000",
++            "multitouch_guard = 1",
++        ] {
++            assert!(parse(invalid).is_err());
++        }
++    }
++}
+diff --git c/src/core.rs i/src/core.rs
+index abd11c5..9a2f5f5 100644
+--- c/src/core.rs
++++ i/src/core.rs
+@@ -44,6 +44,8 @@ pub struct Engine {
+     options: EngineOptions,
+     sliders: Vec<SliderSpec>,
+     buttonpad: bool,
++    slider_suppressed: bool,
++    suppression_promoted: Vec<Event>,
+     pressed_physical_buttons: BTreeSet<u16>,
+     current_slot: i32,
+     slots: Vec<SlotState>,
+@@ -66,6 +68,8 @@ impl Engine {
+             options: EngineOptions::default(),
+             sliders: Vec::new(),
+             buttonpad: false,
++            slider_suppressed: false,
++            suppression_promoted: Vec::new(),
+             pressed_physical_buttons: BTreeSet::new(),
+             slots: vec![SlotState::default(); slot_count],
+             pending_tap: None,
+diff --git c/src/core/contact.rs i/src/core/contact.rs
+index 2e37fa6..040b604 100644
+--- c/src/core/contact.rs
++++ i/src/core/contact.rs
+@@ -40,6 +40,7 @@ pub(super) struct Contact {
+     pub(super) tap_sequence_eligible: bool,
+     pub(super) tap_sequence_match: bool,
+     pub(super) slider_anchor: Option<f32>,
++    pub(super) slider_zone: Option<Zone>,
+ }
+ 
+ #[derive(Debug, Clone, Copy)]
+@@ -71,6 +72,7 @@ impl Contact {
+             tap_sequence_eligible: sequence_eligible,
+             tap_sequence_match: false,
+             slider_anchor: None,
++            slider_zone: None,
+         }
+     }
+ 
+@@ -156,6 +158,15 @@ impl Engine {
+             self.slot_mut(slot)?.held_events.push(event);
+             return Ok(());
+         };
++        if std::env::var_os("EDGEPAD_TRACE").is_some() {
++            let age = std::env::var_os("XDG_RUNTIME_DIR")
++                .and_then(|p| {
++                    std::fs::metadata(std::path::PathBuf::from(p).join("edgepad-typing")).ok()
++                })
++                .and_then(|m| m.modified().ok())
++                .and_then(|t| t.elapsed().ok());
++            eprintln!("edgepad release: at={timestamp:?} typing_age={age:?} suppressed={} contact={contact:?} pending={:?}", self.slider_suppressed,self.pending_tap);
++        }
+         if contact.gesture_rejected {
+             if contact.ownership == Ownership::Passthrough {
+                 self.push_passthrough_event_for_current_slot(event, output);
+@@ -164,7 +175,7 @@ impl Engine {
+         }
+         match contact.ownership {
+             Ownership::Claimed(zone) => {
+-                let releases_slider_zone = self.slider_for_zone(zone).is_some();
++                let releases_slider_zone = contact.slider_zone.is_some();
+                 let classified =
+                     classify_gesture(self.caps, slot, zone, &contact, self.options, timestamp).map(
+                         |gesture| ClassifiedContact {
+@@ -184,7 +195,10 @@ impl Engine {
+                             classified.gesture.direction,
+                             GestureDirection::Tap | GestureDirection::DoubleTap
+                         );
+-                    if allowed_for_slider {
++                    if allowed_for_slider
++                        && (!zone.is_corner()
++                            || classified.gesture.direction == GestureDirection::Tap)
++                    {
+                         self.handle_classified_gesture(classified, timestamp, output);
+                     } else {
+                         self.flush_pending_tap(output);
+diff --git c/src/core/frame.rs i/src/core/frame.rs
+index 190166d..eb7cc70 100644
+--- c/src/core/frame.rs
++++ i/src/core/frame.rs
+@@ -47,6 +47,9 @@ impl Engine {
+             .iter()
+             .map(|slot| slot.memory.tool_type)
+             .collect::<Vec<_>>();
++        // An explicit label in this contact's start frame takes precedence
++        // over retained slot metadata, even when it appears before TRACKING_ID.
++        let mut tool_reported = vec![false; self.slots.len()];
+         let mut tracking_ids = self
+             .slots
+             .iter()
+@@ -77,6 +80,17 @@ impl Engine {
+                     let index = (current_slot - self.caps.slot_min) as usize;
+                     tracking_ids[index] = (id >= 0).then_some(id);
+                     if id >= 0 {
++                        // Synaptics firmware may leave MT_TOOL_PALM set after
++                        // keyboard/palm activity and omit a normal finger label
++                        // for subsequent tracking IDs. With the device quirk
++                        // enabled, only a fresh palm report can reject this new
++                        // contact; an active palm stays rejected until lift.
++                        if !self.options.retain_palm_labels
++                            && !tool_reported[index]
++                            && tools[index] == Some(MT_TOOL_PALM)
++                        {
++                            tools[index] = Some(0);
++                        }
+                         contacts.insert(
+                             (current_slot, id),
+                             FrameContactTool {
+@@ -84,11 +98,14 @@ impl Engine {
+                                 palm_reported: false,
+                             },
+                         );
++                    } else {
++                        tool_reported[index] = false;
+                     }
+                 }
+                 Event::ToolType(tool_type) => {
+                     let index = (current_slot - self.caps.slot_min) as usize;
+                     tools[index] = Some(tool_type);
++                    tool_reported[index] = true;
+                     if let Some(id) = tracking_ids[index] {
+                         let contact = contacts
+                             .get_mut(&(current_slot, id))
+@@ -99,6 +116,7 @@ impl Engine {
+                 }
+                 Event::SynDropped => {
+                     tools.fill(None);
++                    tool_reported.fill(false);
+                     tracking_ids.fill(None);
+                     contacts.clear();
+                     current_slot = self.caps.slot_min;
+@@ -130,6 +148,7 @@ impl Engine {
+             }
+         }
+         let mut output = FrameOutput::empty();
++        output.passthrough.append(&mut self.suppression_promoted);
+         if let Some(timestamp) = timestamp {
+             self.expire_pending_tap(timestamp, &mut output);
+         }
+@@ -164,6 +183,9 @@ impl Engine {
+                     if tool.is_palm() {
+                         contact.reject_gestures();
+                     }
++                    if std::env::var_os("EDGEPAD_TRACE").is_some() {
++                        eprintln!("edgepad down: at={timestamp:?} id={tracking_id} effective_tool={:?} fresh_palm={} suppressed={}",tool.tool_type,tool.is_palm(), self.slider_suppressed);
++                    }
+                     let slot_state = self.slot_mut(slot)?;
+                     slot_state.begin_contact(slot, contact)?;
+                     slot_state.memory.tool_type = tool.tool_type;
+diff --git c/src/core/routing.rs i/src/core/routing.rs
+index e747145..558f5f3 100644
+--- c/src/core/routing.rs
++++ i/src/core/routing.rs
+@@ -4,6 +4,16 @@ use super::sliders::slider_position;
+ use super::{Engine, Event, FrameOutput, Ownership, SlotError, Zone};
+ 
+ impl Engine {
++    /// Suppressed contacts are promoted once, then remain ordinary input until
++    /// lift. Finishing a scroll or typing pause cannot re-arm a held finger.
++    pub fn set_slider_suppressed(&mut self, suppressed: bool) {
++        self.slider_suppressed = suppressed;
++        if suppressed {
++            self.pending_tap = None;
++            let promoted = self.promote_claimed_contacts();
++            self.suppression_promoted.extend(promoted);
++        }
++    }
+     pub fn set_buttonpad(&mut self, buttonpad: bool) {
+         self.buttonpad = buttonpad;
+         if !buttonpad {
+@@ -90,7 +100,9 @@ impl Engine {
+         let (Some(start_x), Some(start_y)) = (contact.start_x, contact.start_y) else {
+             return Ok(());
+         };
+-        let zone = if self.buttonpad && !self.pressed_physical_buttons.is_empty() {
++        let zone = if self.slider_suppressed
++            || (self.buttonpad && !self.pressed_physical_buttons.is_empty())
++        {
+             None
+         } else {
+             self.zone_for_position(start_x, start_y)
+@@ -117,8 +129,14 @@ impl Engine {
+             return Ok(());
+         };
+ 
+-        let slider_anchor = self
+-            .slider_for_zone(zone)
++        let slider_zone = if zone.is_corner() {
++            self.edge_zone_for_position(start_x, start_y)
++        } else {
++            Some(zone)
++        }
++        .filter(|zone| self.slider_for_zone(*zone).is_some());
++        let slider_anchor = slider_zone
++            .and_then(|zone| self.slider_for_zone(zone))
+             .and_then(|spec| slider_position(self.caps, spec.axis, contact));
+         let sequence_match = !rejected && self.contact_matches_pending_tap(contact, zone);
+         // Palms neither complete nor interrupt an unrelated finger's pending tap.
+@@ -130,6 +148,7 @@ impl Engine {
+         let contact = state.contact.as_mut().expect("contact is being classified");
+         contact.ownership = Ownership::Claimed(zone);
+         contact.slider_anchor = slider_anchor;
++        contact.slider_zone = slider_zone;
+         contact.tap_sequence_match = sequence_match;
+         state.held_events.clear();
+         Ok(())
+@@ -173,6 +192,24 @@ impl Engine {
+     fn zone_for_position(&self, start_x: i32, start_y: i32) -> Option<Zone> {
+         let x = self.caps.x.normalize(start_x);
+         let y = self.caps.y.normalize(start_y);
++        // Only configured corners reserve a 10% square. Their sliders still
++        // use the original edge widths and action bindings.
++        for (zone, inside) in [
++            (Zone::TopLeft, x < 0.10 && y < 0.10),
++            (Zone::TopRight, x > 0.90 && y < 0.10),
++            (Zone::BottomLeft, x < 0.10 && y > 0.90),
++            (Zone::BottomRight, x > 0.90 && y > 0.90),
++        ] {
++            if inside && self.options.double_tap_zones.contains(zone) {
++                return Some(zone);
++            }
++        }
++        self.edge_zone_for_position(start_x, start_y)
++    }
++
++    fn edge_zone_for_position(&self, start_x: i32, start_y: i32) -> Option<Zone> {
++        let x = self.caps.x.normalize(start_x);
++        let y = self.caps.y.normalize(start_y);
+ 
+         // This order resolves corner overlaps and is part of gesture behavior.
+         if x < self.edges.left {
+diff --git c/src/core/sliders.rs i/src/core/sliders.rs
+index beac295..e331043 100644
+--- c/src/core/sliders.rs
++++ i/src/core/sliders.rs
+@@ -1,8 +1,8 @@
+ //! Continuous slider steps and fractional movement retention.
+ 
+ use super::{
+-    Capabilities, Contact, Engine, FrameOutput, Ownership, SliderAxis, SliderDirection, SliderSpec,
+-    SliderStep, SlotError, Zone,
++    Capabilities, Contact, ContactPhase, Engine, FrameOutput, Ownership, SliderAxis,
++    SliderDirection, SliderSpec, SliderStep, SlotError, Zone,
+ };
+ 
+ impl Engine {
+@@ -18,7 +18,15 @@ impl Engine {
+             if contact.gesture_rejected {
+                 return Ok(());
+             }
+-            let Ownership::Claimed(zone) = contact.ownership else {
++            let Ownership::Claimed(owner_zone) = contact.ownership else {
++                return Ok(());
++            };
++            // Allow ordinary landing jitter during a corner tap. Once the
++            // finger intentionally moves, the existing edge slider takes over.
++            if owner_zone.is_corner() && contact.contact_phase == ContactPhase::TapCandidate {
++                return Ok(());
++            }
++            let Some(zone) = contact.slider_zone else {
+                 return Ok(());
+             };
+             let Some(spec) = self.slider_for_zone(zone) else {
+diff --git c/src/core/types.rs i/src/core/types.rs
+index bf0f48d..9b29cea 100644
+--- c/src/core/types.rs
++++ i/src/core/types.rs
+@@ -99,6 +99,10 @@ pub enum Zone {
+     Right,
+     Top,
+     Bottom,
++    TopLeft,
++    TopRight,
++    BottomLeft,
++    BottomRight,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+@@ -114,9 +118,18 @@ pub enum GestureDirection {
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+ pub struct ZoneSet(u8);
+ 
++impl Zone {
++    pub const fn is_corner(self) -> bool {
++        matches!(
++            self,
++            Self::TopLeft | Self::TopRight | Self::BottomLeft | Self::BottomRight
++        )
++    }
++}
++
+ impl ZoneSet {
+     pub const fn all() -> Self {
+-        Self(0b1111)
++        Self(0xff)
+     }
+ 
+     pub fn from_zones(zones: impl IntoIterator<Item = Zone>) -> Self {
+@@ -138,6 +151,10 @@ const fn zone_bit(zone: Zone) -> u8 {
+         Zone::Right => 1 << 1,
+         Zone::Top => 1 << 2,
+         Zone::Bottom => 1 << 3,
++        Zone::TopLeft => 1 << 4,
++        Zone::TopRight => 1 << 5,
++        Zone::BottomLeft => 1 << 6,
++        Zone::BottomRight => 1 << 7,
+     }
+ }
+ 
+@@ -174,6 +191,9 @@ pub struct SliderSpec {
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ pub struct EngineOptions {
+     pub palm_rejection: bool,
++    /// Keep kernel palm metadata between tracking IDs. Some Synaptics devices
++    /// leave a stale palm value after keyboard use; disable for those devices.
++    pub retain_palm_labels: bool,
+     pub tap_min_duration: Duration,
+     pub tap_max_duration: Duration,
+     /// Per-axis normalized distance used for both tap slop and swipe detection.
+@@ -189,6 +209,7 @@ impl Default for EngineOptions {
+     fn default() -> Self {
+         Self {
+             palm_rejection: DEFAULT_PALM_REJECTION,
++            retain_palm_labels: true,
+             tap_min_duration: Duration::from_millis(DEFAULT_TAP_MIN_DURATION_MS),
+             tap_max_duration: Duration::from_millis(DEFAULT_TAP_MAX_DURATION_MS),
+             swipe_min_distance: DEFAULT_SWIPE_MIN_DISTANCE,
+diff --git c/src/doctor/labels.rs i/src/doctor/labels.rs
+index 1ada98f..2932339 100644
+--- c/src/doctor/labels.rs
++++ i/src/doctor/labels.rs
+@@ -7,6 +7,10 @@ pub(super) fn zone_name(zone: Zone) -> &'static str {
+         Zone::Right => "right",
+         Zone::Top => "top",
+         Zone::Bottom => "bottom",
++        Zone::TopLeft => "top-left",
++        Zone::TopRight => "top-right",
++        Zone::BottomLeft => "bottom-left",
++        Zone::BottomRight => "bottom-right",
+     }
+ }
+ 
+diff --git c/src/lib.rs i/src/lib.rs
+index f80d1c2..3c12f39 100644
+--- c/src/lib.rs
++++ i/src/lib.rs
+@@ -18,6 +18,7 @@ mod diagnostics;
+ 
+ pub mod actions;
+ pub mod config;
++pub mod controls;
+ pub mod device;
+ pub mod doctor;
+ pub mod dump;
+diff --git c/src/proxy.rs i/src/proxy.rs
+index 90477ac..21c39f7 100644
+--- c/src/proxy.rs
++++ i/src/proxy.rs
+@@ -194,6 +194,10 @@ pub struct ProxyRecognitionConfig {
+ }
+ 
+ pub trait GestureHandler {
++    /// Return true to reserve this physical interaction for normal desktop input.
++    fn begin_input_frame(&mut self, _contacts: usize, _timestamp: Option<Duration>) -> bool {
++        false
++    }
+     fn handle_gesture(&mut self, gesture: Gesture);
+ 
+     fn handle_slider_step(&mut self, _step: SliderStep) {}
+diff --git c/src/proxy/session.rs i/src/proxy/session.rs
+index bdbe075..9aa2a51 100644
+--- c/src/proxy/session.rs
++++ i/src/proxy/session.rs
+@@ -211,7 +211,11 @@ impl<'a> ProxySession<'a> {
+         S::Error: std::fmt::Debug,
+         H: GestureHandler,
+     {
++        let previous_contacts = self.touch_state.contact_count();
+         self.touch_state.observe_frame(frame);
++        let contacts = previous_contacts.max(self.touch_state.contact_count());
++        let suppressed = handler.begin_input_frame(contacts, frame.timestamp);
++        self.engine.set_slider_suppressed(suppressed);
+         process_proxy_frame_with_handler(
+             &mut self.engine,
+             &mut self.composer,
+diff --git c/src/proxy/session/input.rs i/src/proxy/session/input.rs
+index 7e68364..a578c4b 100644
+--- c/src/proxy/session/input.rs
++++ i/src/proxy/session/input.rs
+@@ -143,6 +143,10 @@ impl PhysicalTouchState {
+         self.desynchronized || self.btn_touch_down || self.active_slots.iter().any(|active| *active)
+     }
+ 
++    pub(super) fn contact_count(&self) -> usize {
++        self.active_slots.iter().filter(|active| **active).count()
++    }
++
+     pub(super) fn mark_desynchronized(&mut self) {
+         self.active_slots.fill(false);
+         self.btn_touch_down = false;
+diff --git c/src/proxy/session/tests.rs i/src/proxy/session/tests.rs
+index adfc06a..9e04399 100644
+--- c/src/proxy/session/tests.rs
++++ i/src/proxy/session/tests.rs
+@@ -189,6 +189,7 @@ fn disabled_palm_rejection_ignores_seeded_slot_type() {
+ 
+ #[derive(Default)]
+ struct SessionHandler {
++    guard_multitouch: bool,
+     pending: Option<ProxyRecognitionConfig>,
+     gestures: Vec<crate::core::Gesture>,
+     order: Vec<&'static str>,
+@@ -196,6 +197,9 @@ struct SessionHandler {
+ }
+ 
+ impl GestureHandler for SessionHandler {
++    fn begin_input_frame(&mut self, contacts: usize, _timestamp: Option<Duration>) -> bool {
++        self.guard_multitouch && contacts > 1
++    }
+     fn handle_gesture(&mut self, gesture: crate::core::Gesture) {
+         self.gestures.push(gesture);
+         self.order.push("gesture");
+@@ -211,6 +215,42 @@ impl GestureHandler for SessionHandler {
+     }
+ }
+ 
++#[test]
++fn second_finger_suppresses_the_whole_frame_before_any_slider_dispatch() {
++    use crate::core::{SliderAxis, SliderSpec};
++    use crate::proxy::StopAfterFrameLimit;
++    let limit = ProxyRunLimit::Frames {
++        frame_boundaries: 100,
++        stop_after_limit: StopAfterFrameLimit::WhenIdle,
++    };
++    let mut config = session_config(EngineOptions::default());
++    config.slider_specs = vec![SliderSpec {
++        zone: Zone::Left,
++        axis: SliderAxis::Vertical,
++        step: 0.01,
++    }];
++    let mut h = Harness::new(config, &limit);
++    h.handler.guard_multitouch = true;
++    h.frame(press(20), 1000, 0);
++    // Position changes precede the second finger's down in this frame.
++    h.frame(
++        vec![
++            RawEvent::abs_mt_position_y(100),
++            RawEvent::abs_mt_slot(1),
++            RawEvent::abs_mt_tracking_id(2),
++            RawEvent::abs_mt_position_x(500),
++            RawEvent::abs_mt_position_y(300),
++        ],
++        1010,
++        10,
++    );
++    assert_eq!(h.session.stats.slider_step_count(), 0);
++    assert!(
++        h.session.stats.composed_events > 0,
++        "contacts must pass through"
++    );
++}
++
+ struct Harness<'a> {
+     session: ProxySession<'a>,
+     sink: crate::raw::RecordingRawOutputSink,
+diff --git c/src/status.rs i/src/status.rs
+index ec7c327..5653899 100644
+--- c/src/status.rs
++++ i/src/status.rs
+@@ -369,6 +369,10 @@ fn zone_name(zone: Zone) -> &'static str {
+         Zone::Right => "right",
+         Zone::Top => "top",
+         Zone::Bottom => "bottom",
++        Zone::TopLeft => "top-left",
++        Zone::TopRight => "top-right",
++        Zone::BottomLeft => "bottom-left",
++        Zone::BottomRight => "bottom-right",
+     }
+ }
+ 
+diff --git c/tests/corner_shortcuts.rs i/tests/corner_shortcuts.rs
+new file mode 100644
+index 0000000..8d204bd
+--- /dev/null
++++ i/tests/corner_shortcuts.rs
+@@ -0,0 +1,149 @@
++use edgepad::config::EdgepadConfig;
++use edgepad::core::{AxisRange, Capabilities, Engine, Event, FrameOutput, GestureDirection, Zone};
++use std::time::Duration;
++
++fn engine(corners: &[&str]) -> Engine {
++    let mut text = String::from(
++        r#"
++left_edge_width = 0.05
++right_edge_width = 0.05
++[[sliders]]
++zone = "left"
++step = 0.01
++up = ["edgepad-control", "brightness", "+1"]
++down = ["edgepad-control", "brightness", "-1"]
++[[sliders]]
++zone = "right"
++step = 0.01
++up = ["edgepad-control", "volume", "+1"]
++down = ["edgepad-control", "volume", "-1"]
++"#,
++    );
++    for corner in corners {
++        text += &format!("\n[[gestures]]\nzone = \"{corner}\"\ndirection = \"double-tap\"\naction = {{log = true}}\n");
++    }
++    let config = EdgepadConfig::parse(&text).unwrap();
++    Engine::with_options(
++        Capabilities {
++            slot_min: 0,
++            slot_max: 4,
++            x: AxisRange { min: 0, max: 1000 },
++            y: AxisRange { min: 0, max: 1000 },
++        },
++        config.active_edge_widths(),
++        config.slider_specs(),
++        config.engine_options(),
++    )
++}
++fn frame(engine: &mut Engine, time: u64, events: &[Event]) -> FrameOutput {
++    engine
++        .process_frame_at(events, Duration::from_millis(time))
++        .unwrap()
++}
++fn down(engine: &mut Engine, time: u64, x: i32, y: i32) -> FrameOutput {
++    frame(
++        engine,
++        time,
++        &[
++            Event::slot(0),
++            Event::tracking_id(time as i32),
++            Event::x(x),
++            Event::y(y),
++        ],
++    )
++}
++fn up(engine: &mut Engine, time: u64) -> FrameOutput {
++    frame(engine, time, &[Event::tracking_id(-1)])
++}
++#[test]
++fn four_corners_launch_once_on_second_release_and_single_taps_expire_silently() {
++    for (name, zone, x, y) in [
++        ("top-left", Zone::TopLeft, 80, 50),
++        ("top-right", Zone::TopRight, 920, 50),
++        ("bottom-left", Zone::BottomLeft, 80, 950),
++        ("bottom-right", Zone::BottomRight, 920, 950),
++    ] {
++        let mut e = engine(&[name]);
++        assert!(down(&mut e, 100, x, y).passthrough.is_empty());
++        assert!(up(&mut e, 160).gestures.is_empty());
++        down(&mut e, 240, x, y);
++        let out = up(&mut e, 300);
++        assert_eq!(out.gestures.len(), 1);
++        assert_eq!(out.gestures[0].zone, zone);
++        assert_eq!(out.gestures[0].direction, GestureDirection::DoubleTap);
++        assert!(e
++            .advance_time(Duration::from_millis(900))
++            .gestures
++            .is_empty());
++        down(&mut e, 1000, x, y);
++        up(&mut e, 1060);
++        assert!(e
++            .advance_time(Duration::from_millis(1500))
++            .gestures
++            .is_empty());
++    }
++}
++#[test]
++fn disabled_corner_and_center_remain_pointer_input() {
++    let mut e = engine(&["top-left"]);
++    assert!(!down(&mut e, 100, 920, 50).passthrough.is_empty());
++    up(&mut e, 160);
++    assert!(!down(&mut e, 240, 500, 500).passthrough.is_empty());
++    up(&mut e, 300);
++    assert!(e
++        .advance_time(Duration::from_millis(900))
++        .gestures
++        .is_empty());
++}
++#[test]
++fn corner_jitter_is_a_tap_but_intentional_edge_motion_remains_a_slider() {
++    let mut e = engine(&["top-right"]);
++    down(&mut e, 100, 980, 50);
++    assert!(frame(&mut e, 120, &[Event::y(54)]).slider_steps.is_empty());
++    up(&mut e, 160);
++    down(&mut e, 240, 980, 50);
++    assert_eq!(
++        up(&mut e, 300).gestures[0].direction,
++        GestureDirection::DoubleTap
++    );
++    down(&mut e, 500, 980, 50);
++    let out = frame(&mut e, 550, &[Event::y(150)]);
++    assert!(!out.slider_steps.is_empty());
++    assert!(out.slider_steps.iter().all(|s| s.zone == Zone::Right));
++    assert!(up(&mut e, 600).gestures.is_empty());
++    // Outside the configured 5% volume strip, corner movement cannot change volume.
++    down(&mut e, 800, 920, 50);
++    assert!(frame(&mut e, 850, &[Event::y(150)]).slider_steps.is_empty());
++    assert!(up(&mut e, 900).gestures.is_empty());
++}
++#[test]
++fn corners_never_pair_across_zones_or_after_guard_click_or_lost_input() {
++    let mut e = engine(&["top-left", "top-right"]);
++    down(&mut e, 100, 80, 50);
++    up(&mut e, 160);
++    down(&mut e, 240, 920, 50);
++    assert!(up(&mut e, 300).gestures.is_empty());
++    e.set_slider_suppressed(true);
++    e.set_slider_suppressed(false);
++    down(&mut e, 380, 920, 50);
++    assert!(up(&mut e, 440).gestures.is_empty());
++    frame(&mut e, 450, &[Event::syn_dropped()]);
++    down(&mut e, 500, 920, 50);
++    assert!(up(&mut e, 560).gestures.is_empty());
++    e.set_buttonpad(true);
++    down(&mut e, 600, 920, 50);
++    e.interrupt_tap_sequence();
++    let promoted = e.update_physical_button(272, true);
++    assert!(!promoted.is_empty());
++    assert!(up(&mut e, 660).gestures.is_empty());
++}
++#[test]
++fn config_rejects_corner_swipes_and_sliders() {
++    assert!(EdgepadConfig::parse(
++        "[[gestures]]\nzone='top-left'\ndirection='up'\naction={log=true}"
++    )
++    .is_err());
++    assert!(
++        EdgepadConfig::parse("[[sliders]]\nzone='top-left'\nup=['true']\ndown=['true']").is_err()
++    );
++}
+diff --git c/tests/palm_contact_scope.rs i/tests/palm_contact_scope.rs
+new file mode 100644
+index 0000000..e2fe74f
+--- /dev/null
++++ i/tests/palm_contact_scope.rs
+@@ -0,0 +1,187 @@
++//! Regression from SYN30FA:00 06CB:D004 after Super+W: slot 0 retains
++//! MT_TOOL_PALM, but the next normal finger sends no TOOL_TYPE update.
++use edgepad::config::EdgepadConfig;
++use edgepad::core::{AxisRange, Capabilities, Engine, GestureDirection, Zone};
++use edgepad::raw::{route_raw_frame, RawEvent, RawFrame, RoutedRawFrame, ABS_MT_TOOL_TYPE, EV_ABS};
++use std::time::Duration;
++
++fn tool(kind: i32) -> RawEvent {
++    RawEvent::new(EV_ABS, ABS_MT_TOOL_TYPE, kind)
++}
++fn engine() -> Engine {
++    let mut text = String::from(
++        r#"
++retain_palm_labels = false
++palm_rejection = true
++left_edge_width = 0.05
++right_edge_width = 0.05
++[[sliders]]
++zone = "right"
++step = 0.01
++up = ["edgepad-control", "volume", "+1"]
++down = ["edgepad-control", "volume", "-1"]
++[[sliders]]
++zone = "left"
++step = 0.01
++up = ["edgepad-control", "brightness", "+1"]
++down = ["edgepad-control", "brightness", "-1"]
++"#,
++    );
++    for corner in ["top-left", "top-right", "bottom-left", "bottom-right"] {
++        text += &format!(
++            "\n[[gestures]]\nzone='{corner}'\ndirection='double-tap'\naction={{log=true}}\n"
++        );
++    }
++    let c = EdgepadConfig::parse(&text).unwrap();
++    Engine::with_options(
++        Capabilities {
++            slot_min: 0,
++            slot_max: 4,
++            x: AxisRange { min: 0, max: 1368 },
++            y: AxisRange { min: 0, max: 900 },
++        },
++        c.active_edge_widths(),
++        c.slider_specs(),
++        c.engine_options(),
++    )
++}
++fn frame(e: &mut Engine, t: u64, events: Vec<RawEvent>) -> RoutedRawFrame {
++    route_raw_frame(e, &RawFrame::new_at(events, Duration::from_millis(t))).unwrap()
++}
++fn down(id: i32, x: i32, y: i32) -> Vec<RawEvent> {
++    vec![
++        RawEvent::abs_mt_slot(0),
++        RawEvent::abs_mt_tracking_id(id),
++        RawEvent::abs_mt_position_x(x),
++        RawEvent::abs_mt_position_y(y),
++    ]
++}
++fn up(e: &mut Engine, t: u64) -> RoutedRawFrame {
++    frame(e, t, vec![RawEvent::abs_mt_tracking_id(-1)])
++}
++fn previous_palm(e: &mut Engine) {
++    let mut events = down(2013, 24, 847);
++    events.push(tool(2));
++    frame(e, 100, events);
++    // Keyboard shortcut suppression must not make the next tracking ID a palm.
++    e.set_slider_suppressed(true);
++    up(e, 160);
++    e.set_slider_suppressed(false);
++}
++#[test]
++fn both_sliders_recover_after_keyboard_guard_and_previous_palm_without_workspace_change() {
++    for (x, zone) in [(41, Zone::Left), (1340, Zone::Right)] {
++        let mut e = engine();
++        previous_palm(&mut e);
++        frame(&mut e, 1000, down(2014, x, 477));
++        let out = frame(&mut e, 1050, vec![RawEvent::abs_mt_position_y(296)]);
++        assert!(
++            !out.slider_steps.is_empty(),
++            "new finger inherited previous palm label"
++        );
++        assert!(out.slider_steps.iter().all(|s| s.zone == zone));
++        assert!(up(&mut e, 1100).gestures.is_empty());
++    }
++}
++#[test]
++fn corner_double_taps_recover_from_retained_palm_on_the_same_workspace() {
++    for (x, y, zone) in [
++        (40, 40, Zone::TopLeft),
++        (1340, 40, Zone::TopRight),
++        (40, 860, Zone::BottomLeft),
++        (1340, 860, Zone::BottomRight),
++    ] {
++        let mut e = engine();
++        previous_palm(&mut e);
++        frame(&mut e, 1000, down(2014, x, y));
++        assert!(up(&mut e, 1060).gestures.is_empty());
++        frame(&mut e, 1150, down(2015, x, y));
++        let out = up(&mut e, 1210);
++        assert_eq!(out.gestures.len(), 1);
++        assert_eq!(out.gestures[0].zone, zone);
++        assert_eq!(out.gestures[0].direction, GestureDirection::DoubleTap);
++    }
++}
++#[test]
++fn fresh_palm_reports_before_and_after_down_still_cancel_the_entire_contact() {
++    for before in [true, false] {
++        let mut e = engine();
++        previous_palm(&mut e);
++        let mut events = down(2014, 41, 477);
++        if before {
++            events.insert(1, tool(2));
++        } else {
++            events.push(tool(2));
++        }
++        frame(&mut e, 1000, events);
++        assert!(frame(&mut e, 1050, vec![RawEvent::abs_mt_position_y(296)])
++            .slider_steps
++            .is_empty());
++        // A late finger classification cannot re-arm a palm while it is held.
++        assert!(frame(
++            &mut e,
++            1060,
++            vec![tool(0), RawEvent::abs_mt_position_y(200)]
++        )
++        .slider_steps
++        .is_empty());
++        assert!(up(&mut e, 1100).gestures.is_empty());
++    }
++}
++#[test]
++fn visible_finger_clears_virtual_palm_metadata_after_previous_contact() {
++    let mut e = engine();
++    previous_palm(&mut e);
++    let out = frame(&mut e, 1000, down(2014, 700, 477));
++    assert!(out.passthrough.contains(&tool(0)));
++    assert!(!out.passthrough.contains(&tool(2)));
++}
++#[test]
++fn contact_scope_is_opt_in_and_typed() {
++    assert!(
++        EdgepadConfig::parse("")
++            .unwrap()
++            .engine_options()
++            .retain_palm_labels
++    );
++    assert!(
++        !EdgepadConfig::parse("retain_palm_labels=false")
++            .unwrap()
++            .engine_options()
++            .retain_palm_labels
++    );
++    assert!(EdgepadConfig::parse("retain_palm_labels='false'").is_err());
++}
++
++#[test]
++fn same_frame_slot_reuse_does_not_transfer_an_old_palms_explicit_report() {
++    let mut e = engine();
++    frame(&mut e, 100, down(1, 41, 477));
++    let mut events = vec![tool(2), RawEvent::abs_mt_tracking_id(-1)];
++    events.extend(down(2, 41, 477));
++    frame(&mut e, 160, events);
++    assert!(!frame(&mut e, 200, vec![RawEvent::abs_mt_position_y(296)])
++        .slider_steps
++        .is_empty());
++    up(&mut e, 250);
++}
++
++#[test]
++fn recovery_snapshot_palm_does_not_poison_future_contacts() {
++    use edgepad::core::ResyncContact;
++    let mut e = engine();
++    e.restore_passthrough_contacts(&[ResyncContact {
++        slot: 0,
++        tracking_id: 1,
++        x: 41,
++        y: 477,
++        tool_type: Some(2),
++    }])
++    .unwrap();
++    up(&mut e, 100);
++    frame(&mut e, 1000, down(2, 41, 477));
++    assert!(!frame(&mut e, 1050, vec![RawEvent::abs_mt_position_y(296)])
++        .slider_steps
++        .is_empty());
++    up(&mut e, 1100);
++}
+diff --git c/tests/release_artifacts.rs i/tests/release_artifacts.rs
+index ef2cf06..75ec8cc 100644
+--- c/tests/release_artifacts.rs
++++ i/tests/release_artifacts.rs
+@@ -40,6 +40,9 @@ fn release_example_config_parses_and_uses_axis_appropriate_gestures() {
+                     "top examples should use horizontal or tap gestures: {binding:?}"
+                 );
+             }
++            Zone::TopLeft | Zone::TopRight | Zone::BottomLeft | Zone::BottomRight => {
++                panic!("stock examples do not contain corner bindings")
++            }
+             Zone::Bottom => {
+                 assert!(
+                     matches!(
+diff --git c/tests/slider_guards.rs i/tests/slider_guards.rs
+new file mode 100644
+index 0000000..61d89bc
+--- /dev/null
++++ i/tests/slider_guards.rs
+@@ -0,0 +1,120 @@
++use edgepad::core::{
++    AxisRange, Capabilities, EdgeWidths, Engine, Event, SliderAxis, SliderSpec, Zone,
++};
++
++fn engine() -> Engine {
++    Engine::with_sliders(
++        Capabilities {
++            slot_min: 0,
++            slot_max: 4,
++            x: AxisRange { min: 0, max: 1000 },
++            y: AxisRange { min: 0, max: 1000 },
++        },
++        EdgeWidths::all(0.08),
++        vec![SliderSpec {
++            zone: Zone::Left,
++            axis: SliderAxis::Vertical,
++            step: 0.01,
++        }],
++    )
++}
++#[test]
++fn a_guard_promotes_edge_contact_and_requires_lift_to_rearm() {
++    let mut engine = engine();
++    engine
++        .process_frame(&[
++            Event::slot(0),
++            Event::tracking_id(4),
++            Event::x(20),
++            Event::y(500),
++        ])
++        .unwrap();
++    assert!(!engine
++        .process_frame(&[Event::y(400)])
++        .unwrap()
++        .slider_steps
++        .is_empty());
++    engine.set_slider_suppressed(true);
++    let frame = engine.process_frame(&[Event::y(300)]).unwrap();
++    assert!(frame.slider_steps.is_empty());
++    assert!(frame.passthrough.contains(&Event::tracking_id(4)));
++    engine.set_slider_suppressed(false);
++    assert!(engine
++        .process_frame(&[Event::y(200)])
++        .unwrap()
++        .slider_steps
++        .is_empty());
++    engine.process_frame(&[Event::tracking_id(-1)]).unwrap();
++    engine
++        .process_frame(&[Event::tracking_id(5), Event::x(20), Event::y(500)])
++        .unwrap();
++    assert!(!engine
++        .process_frame(&[Event::y(300)])
++        .unwrap()
++        .slider_steps
++        .is_empty());
++}
++#[test]
++fn contacts_starting_during_typing_remain_normal_input() {
++    let mut engine = engine();
++    engine.set_slider_suppressed(true);
++    let frame = engine
++        .process_frame(&[
++            Event::slot(0),
++            Event::tracking_id(4),
++            Event::x(20),
++            Event::y(500),
++        ])
++        .unwrap();
++    assert!(frame.passthrough.contains(&Event::tracking_id(4)));
++    assert!(engine
++        .process_frame(&[Event::y(100)])
++        .unwrap()
++        .slider_steps
++        .is_empty());
++}
++
++#[test]
++fn fine_native_steps_preserve_distance_at_different_input_rates() {
++    use edgepad::config::EdgepadConfig;
++    let config = EdgepadConfig::parse(
++        r#"
++        [[sliders]]
++        zone = "right"
++        step = 0.01
++        up = ["/home/test/edgepad-control", "volume", "+1"]
++        down = ["/home/test/edgepad-control", "volume", "-1"]
++    "#,
++    )
++    .unwrap();
++    assert!((config.slider_specs()[0].step - 0.0025).abs() < 0.000001);
++    for chunks in [1, 9, 90] {
++        let mut engine = Engine::with_sliders(
++            Capabilities {
++                slot_min: 0,
++                slot_max: 4,
++                x: AxisRange { min: 0, max: 1368 },
++                y: AxisRange { min: 0, max: 900 },
++            },
++            config.active_edge_widths(),
++            config.slider_specs(),
++        );
++        engine
++            .process_frame(&[
++                Event::slot(0),
++                Event::tracking_id(4),
++                Event::x(1360),
++                Event::y(450),
++            ])
++            .unwrap();
++        let mut count = 0;
++        for n in 1..=chunks {
++            count += engine
++                .process_frame(&[Event::y(450 - 90 * n / chunks)])
++                .unwrap()
++                .slider_steps
++                .len();
++        }
++        assert_eq!(count, 40, "same 10% stroke at {chunks} event chunks");
++    }
++}

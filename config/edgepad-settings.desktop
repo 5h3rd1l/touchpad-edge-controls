@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Touchpad Edge Controls
+Comment=Calibrate volume and brightness gestures on your touchpad edges
+Exec=@BIN@/edgepad-settings
+Icon=input-touchpad
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=touchpad;trackpad;edge;volume;brightness;gestures;
+StartupNotify=true

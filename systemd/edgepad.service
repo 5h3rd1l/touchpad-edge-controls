@@ -1,0 +1,21 @@
+[Unit]
+Description=Touchpad edge sliders for volume and brightness
+Documentation=https://github.com/assembledev/edgepad
+PartOf=graphical-session.target
+After=graphical-session.target
+Wants=edgepad-control.service
+After=edgepad-control.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=45s
+TimeoutStopSec=10s
+ExecStart=%h/.local/bin/edgepad daemon --config %h/.config/edgepad/edgepad.toml
+ExecReload=/usr/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3s
+Environment=PATH=/usr/share/omarchy/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=graphical-session.target

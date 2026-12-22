@@ -1,0 +1,6 @@
+# Managed by Touchpad Edge Controls.
+enabled = true
+acceleration = false
+acceleration_gain = 2.0
+typing_guard_ms = 450
+multitouch_guard = true

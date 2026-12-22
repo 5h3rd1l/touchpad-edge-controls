@@ -1,0 +1,18 @@
+[Unit]
+Description=Low latency backend for touchpad edge sliders
+PartOf=graphical-session.target edgepad.service
+After=graphical-session.target pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=%h/.local/bin/edgepad-control serve
+Restart=on-failure
+RestartSec=1s
+TimeoutStartSec=5s
+TimeoutStopSec=3s
+Environment=PATH=/usr/share/omarchy/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=graphical-session.target

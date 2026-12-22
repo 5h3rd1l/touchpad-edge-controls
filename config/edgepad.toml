@@ -1,0 +1,21 @@
+# One-finger sliders: start inside an outer strip and move vertically.
+# Center touches and ordinary gestures pass through.
+# "auto" picks the touchpad; `edgepad doctor` shows which one.
+device = "auto"
+palm_rejection = true
+# Uncomment if sliders stop responding after a palm touch or Super+W.
+# Some touchpads keep a stale palm label for the next finger.
+# retain_palm_labels = false
+edge_width = 0.05
+
+[[sliders]]
+zone = "right"
+step = 0.01
+up = ["edgepad-control", "volume", "+1"]
+down = ["edgepad-control", "volume", "-1"]
+
+[[sliders]]
+zone = "left"
+step = 0.01
+up = ["edgepad-control", "brightness", "+1"]
+down = ["edgepad-control", "brightness", "-1"]
