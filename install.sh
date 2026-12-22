@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds edgepad + the controller and installs into your home directory.
-# Existing configs are never overwritten. Nothing runs as root.
+# Your configs are kept; binaries and systemd units are replaced. Nothing runs as root.
 set -eu
 
 repo=$(cd "$(dirname "$0")" && pwd)
